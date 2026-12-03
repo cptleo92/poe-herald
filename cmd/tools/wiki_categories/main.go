@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/joho/godotenv"
 )
 
 // This tool queries the MediaWiki API to list ALL categories on a given wiki,
@@ -80,6 +82,10 @@ type categoryInfo struct {
 	Subcats int
 }
 
+// userAgent is sent on every wiki request. main builds it from CONTACT_EMAIL,
+// because the wikis ask bots to send a contact address.
+var userAgent string
+
 func main() {
 	game := flag.String("game", "poe1", "Which wiki to scan (poe1 or poe2)")
 	output := flag.String("out", "", "Output file path (e.g. data/poe2_categories.txt)")
@@ -88,6 +94,14 @@ func main() {
 	if *game != "poe1" && *game != "poe2" {
 		log.Fatal("Invalid game. Must be 'poe1' or 'poe2'.")
 	}
+
+	// Load .env when it is there. A missing file is fine if the variable is already set.
+	_ = godotenv.Load()
+	contact := os.Getenv("CONTACT_EMAIL")
+	if contact == "" {
+		log.Fatal("CONTACT_EMAIL is missing. Set it in .env.")
+	}
+	userAgent = fmt.Sprintf("poe-herald/1.0.0 (contact: %s)", contact)
 
 	apiURL := poe1API
 	if *game == "poe2" {
@@ -227,7 +241,7 @@ func fetchCategoryInfo(client *http.Client, apiURL string, categories []string) 
 			log.Printf("Warning: failed to create request for batch %d: %v", i/batchSize, err)
 			continue
 		}
-		req.Header.Set("User-Agent", "poe-herald/1.0.0 (contact: leo.cheng92@gmail.com)")
+		req.Header.Set("User-Agent", userAgent)
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -276,7 +290,7 @@ func fetchSubcategories(client *http.Client, apiURL string, category string) []s
 			log.Printf("Warning: failed to create subcategory request for %s: %v", category, err)
 			return results
 		}
-		req.Header.Set("User-Agent", "poe-herald/1.0.0 (contact: leo.cheng92@gmail.com)")
+		req.Header.Set("User-Agent", userAgent)
 
 		resp, err := client.Do(req)
 		if err != nil {

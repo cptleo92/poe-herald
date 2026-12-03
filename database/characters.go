@@ -1,10 +1,10 @@
 package database
 
 import (
-	"context"
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -12,155 +12,118 @@ type CharacterModel struct {
 	DB *pgxpool.Pool
 }
 
+// Character is a GGG character that a user linked for tracking.
+// Game is "poe1" or "poe2" (ggg.GamePoe1 / ggg.GamePoe2) and is never empty.
 type Character struct {
-	ID         int       `json:"id"`
-	UserID     string    `json:"user_id"`
-	Name       string    `json:"name"`
-	Game       string    `json:"game"`
-	Realm      string    `json:"realm"`
-	Class      string    `json:"class"`
-	League     string    `json:"league"`
-	Level      int       `json:"level"`
-	Experience int       `json:"experience"`
-	GuildID    *string   `json:"guild_id,omitempty"`
-	LinkedAt   time.Time `json:"linked_at"`
+	ID         int       `db:"id"`
+	UserID     string    `db:"user_id"`
+	Name       string    `db:"name"`
+	Game       string    `db:"game"`
+	Realm      string    `db:"realm"`
+	Class      string    `db:"class"`
+	League     string    `db:"league"`
+	Level      int       `db:"level"`
+	Experience int       `db:"experience"`
+	GuildID    *string   `db:"guild_id"` // nil when the character was linked in a DM
+	LinkedAt   time.Time `db:"linked_at"`
 }
 
-func (m *CharacterModel) InsertCharacter(character Character) error {
-	query := `
-		INSERT INTO characters (
-			user_id, name, game, realm, class, league, level, experience,
-			guild_id, linked_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-	`
+const characterColumns = `id, user_id, name, game, realm, class, league, level, experience, guild_id, linked_at`
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+const insertCharacterQuery = `
+	INSERT INTO characters (user_id, name, game, realm, class, league, level, experience, guild_id)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+`
+
+func insertCharacterArgs(c Character) []any {
+	return []any{c.UserID, c.Name, c.Game, c.Realm, c.Class, c.League, c.Level, c.Experience, c.GuildID}
+}
+
+// Insert links a character. It fails with a duplicate error (see IsDuplicate)
+// when the user already linked the same name in the same game.
+func (m *CharacterModel) Insert(c Character) error {
+	ctx, cancel := queryContext()
 	defer cancel()
 
-	linkedAt := character.LinkedAt
-	if linkedAt.IsZero() {
-		linkedAt = time.Now().UTC()
-	}
-
-	game := character.Game
-	if game == "" {
-		game = "poe1"
-	}
-
-	args := []any{
-		character.UserID, character.Name, game, character.Realm, character.Class, character.League,
-		character.Level, character.Experience,
-		character.GuildID, linkedAt,
-	}
-
-	_, err := m.DB.Exec(ctx, query, args...)
+	_, err := m.DB.Exec(ctx, insertCharacterQuery, insertCharacterArgs(c)...)
 	return err
 }
 
-// ListByGuildID returns linked characters for a Discord guild (guild_id match).
-func (m *CharacterModel) ListByGuildID(guildID string) ([]Character, error) {
-	query := `
-		SELECT id, user_id, name, game, realm, class, league, level, experience, guild_id, linked_at
-		FROM characters
-		WHERE guild_id = $1
-	`
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+// Replace unlinks one character and links another in one transaction,
+// so a failed insert does not leave the user with the old character deleted.
+// It returns ErrNotFound when the old character is no longer linked.
+func (m *CharacterModel) Replace(userID, oldGame, oldName string, replacement Character) error {
+	ctx, cancel := queryContext()
 	defer cancel()
 
-	rows, err := m.DB.Query(ctx, query, guildID)
+	tx, err := m.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	// Rollback does nothing after a successful Commit.
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `DELETE FROM characters WHERE user_id = $1 AND name = $2 AND game = $3`,
+		userID, oldName, oldGame)
+	if err != nil {
+		return err
+	}
+	// Without this check, a stale swap menu could add a character past the limit.
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, insertCharacterQuery, insertCharacterArgs(replacement)...); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (m *CharacterModel) ListByGuildID(guildID string) ([]Character, error) {
+	return m.list(`SELECT `+characterColumns+` FROM characters WHERE guild_id = $1`, guildID)
+}
+
+func (m *CharacterModel) ListByUserID(userID string) ([]Character, error) {
+	return m.list(`SELECT `+characterColumns+` FROM characters WHERE user_id = $1 ORDER BY linked_at ASC`, userID)
+}
+
+func (m *CharacterModel) list(query string, arg string) ([]Character, error) {
+	ctx, cancel := queryContext()
+	defer cancel()
+
+	rows, err := m.DB.Query(ctx, query, arg)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []Character
-	for rows.Next() {
-		var c Character
-		err := rows.Scan(
-			&c.ID, &c.UserID, &c.Name, &c.Game, &c.Realm, &c.Class, &c.League, &c.Level, &c.Experience,
-			&c.GuildID, &c.LinkedAt,
-		)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	// CollectRows scans every row, closes rows, and returns rows.Err().
+	return pgx.CollectRows(rows, pgx.RowToStructByName[Character])
 }
 
-// UpdateFromGGG updates mutable character fields from the API (row keyed by id).
+// UpdateFromGGG saves the fields that change as the character is played.
 func (m *CharacterModel) UpdateFromGGG(c Character) error {
-	if c.ID == 0 {
-		return fmt.Errorf("UpdateFromGGG: character id required")
-	}
-	game := c.Game
-	if game == "" {
-		game = "poe1"
-	}
 	query := `
 		UPDATE characters
 		SET realm = $1, class = $2, league = $3, level = $4, experience = $5
-		WHERE id = $6 AND game = $7
+		WHERE id = $6
 	`
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+
+	ctx, cancel := queryContext()
 	defer cancel()
 
-	tag, err := m.DB.Exec(ctx, query, c.Realm, c.Class, c.League, c.Level, c.Experience, c.ID, game)
+	tag, err := m.DB.Exec(ctx, query, c.Realm, c.Class, c.League, c.Level, c.Experience, c.ID)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("UpdateFromGGG: no row updated for id=%d game=%s", c.ID, game)
+		return fmt.Errorf("update character id=%d: %w", c.ID, ErrNotFound)
 	}
 	return nil
 }
 
-func (m *CharacterModel) GetByUserID(userID string) ([]Character, error) {
-	query := `
-		SELECT id, user_id, name, game, realm, class, league, level, experience, guild_id, linked_at
-		FROM characters
-		WHERE user_id = $1
-		ORDER BY linked_at ASC
-	`
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	rows, err := m.DB.Query(ctx, query, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var characters []Character
-	for rows.Next() {
-		var c Character
-		err := rows.Scan(
-			&c.ID, &c.UserID, &c.Name, &c.Game, &c.Realm, &c.Class, &c.League, &c.Level, &c.Experience,
-			&c.GuildID, &c.LinkedAt,
-		)
-		if err != nil {
-			return nil, err
-		}
-		characters = append(characters, c)
-	}
-
-	return characters, nil
-}
-
 func (m *CharacterModel) Delete(userID, name, game string) error {
-	if game == "" {
-		game = "poe1"
-	}
-	query := `
-		DELETE FROM characters
-		WHERE user_id = $1 AND name = $2 AND game = $3
-	`
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := queryContext()
 	defer cancel()
 
-	_, err := m.DB.Exec(ctx, query, userID, name, game)
+	_, err := m.DB.Exec(ctx, `DELETE FROM characters WHERE user_id = $1 AND name = $2 AND game = $3`,
+		userID, name, game)
 	return err
 }

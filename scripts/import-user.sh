@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Copy one linked account (GGG OAuth tokens) from the prod DB into your local DB,
-# so the local dev bot can use /link-character and /chat without running OAuth
+# so the local dev bot can use /link-character without running OAuth
 # (GGG only redirects OAuth to bot.poe-herald.com).
+#
+# This needs a live prod host. Set DEPLOY_HOST if the default below is out of date.
 #
 # Usage: scripts/import-user.sh <discord_user_id>
 #   Find your Discord user ID: Discord settings > Advanced > Developer Mode, then right-click yourself > Copy User ID.

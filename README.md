@@ -16,11 +16,10 @@ Run **`/link-account`** (in a server or in a DM with the bot). The bot replies w
 
 | Command | Where | What it does |
 | -------- | ----- | ------------- |
-| `/link-account` | Anywhere | Starts OAuth to link your Path of Exile account. If already linked, use `/link-character` instead. |
-| `/link-character` | Anywhere | Opens a menu to link a league character for the daily leaderboard and chat context. Requires a linked account first. |
+| `/link-account` | Anywhere | Starts OAuth to link your Path of Exile account. Run it again if your link expires. |
+| `/link-character` | Anywhere | Opens a menu to link a league character for the daily leaderboard. Requires a linked account first. |
 | `/remove-character` | Anywhere | Ephemeral menu to unlink one of your tracked characters. |
-| `/set-channel` | Server only | Pick the guild text channel where the bot posts announcements (link celebrations, milestones, etc.). |
-| `/chat` | Anywhere | **`question`** (required): ask build or mechanics questions. Uses wiki RAG plus, when you choose it, a linked character snapshot or a **`https://pobb.in/...`** paste from the follow-up UI. Replies may be sent in DM. Requires `COHERE_API_KEY` on the bot; if missing, chat reports unavailable. |
+| `/set-channel` | Server only, needs Manage Server | Pick the guild text channel where the bot posts announcements (link celebrations, milestones, etc.). |
 
 ## Development
 
@@ -40,8 +39,20 @@ There are two bots. **Local** runs the *Poe Herald Dev* Discord app against your
 make db/migrate      # once, and after adding migrations
 make dev             # hot-reloading dev bot; try commands in your test server
 make test            # same checks CI runs
-go run ./cmd/rag_search -query "how does armour work" -answer   # iterate on /chat without Discord
+go run ./cmd/rag_search -query "how does armour work"   # inspect what the wiki index returns
 ```
+
+### Wiki index and `/chat`
+
+`/chat` is not on `main`. The first version is kept on the `chat-v1-archive` branch. The data tools it needs are still here:
+
+```sh
+go run ./cmd/rag download -game poe1   # mirror wiki text to data/wiki_raw/ (gitignored)
+go run ./cmd/rag ingest -game poe1     # chunk, embed (Cohere), and store in Postgres
+go run ./cmd/tools/seed_passives passives.json   # load passive tree nodes
+```
+
+These need `CONTACT_EMAIL`, and `ingest` also needs `COHERE_API_KEY`.
 
 ### Shipping
 

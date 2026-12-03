@@ -70,8 +70,34 @@ func main() {
 	}
 	defer conn.Close(ctx)
 
-	// 3. Perform Bulk Insert (Batch for speed)
+	// 3. Queue every insert in one batch (one network round trip), inside one transaction.
+	// Postgres aborts a transaction at its first error, so one bad row fails the whole seed.
 	fmt.Printf("Parsed %d nodes. Starting seed...\n", len(tree.Nodes))
+
+	query := `
+		INSERT INTO passive_nodes (id, name, stats, reminder_text)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (id) DO NOTHING
+	`
+
+	batch := &pgx.Batch{}
+	for hashStr, node := range tree.Nodes {
+		// GGG uses string keys for hashes in JSON. Skip "root" and other non-integer keys.
+		id, err := strconv.Atoi(hashStr)
+		if err != nil {
+			continue
+		}
+
+		// Mastery parent nodes have no stats of their own, so they get no row.
+		if len(node.Stats) > 0 {
+			batch.Queue(query, id, node.Name, node.Stats, orEmpty(node.ReminderText))
+		}
+
+		// Each mastery effect becomes its own row and shares the parent node's name.
+		for _, effect := range node.MasteryEffects {
+			batch.Queue(query, effect.Effect, node.Name, effect.Stats, orEmpty(effect.ReminderText))
+		}
+	}
 
 	tx, err := conn.Begin(ctx)
 	if err != nil {
@@ -80,63 +106,22 @@ func main() {
 	}
 	defer tx.Rollback(ctx)
 
-	query := `
-		INSERT INTO passive_nodes (id, name, stats, reminder_text)
-		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (id) DO NOTHING;
-	`
-
-	count := 0
-	for hashStr, node := range tree.Nodes {
-		// GGG uses string keys for hashes in JSON
-		id, err := strconv.Atoi(hashStr)
-		if err != nil {
-			// Skip "root" or other non-integer keys
-			continue
-		}
-
-		// 1. Insert the main node (only if it has stats, avoiding empty mastery parents)
-		if len(node.Stats) > 0 {
-			reminders := node.ReminderText
-			if reminders == nil {
-				reminders = []string{}
-			}
-
-			_, err = tx.Exec(ctx, query, id, node.Name, node.Stats, reminders)
-			if err != nil {
-				fmt.Printf("Error inserting node %d: %v\n", id, err)
-			} else {
-				count++
-			}
-		}
-
-		// 2. Insert any mastery effects as separate rows
-		for _, effect := range node.MasteryEffects {
-			reminders := effect.ReminderText
-			if reminders == nil {
-				reminders = []string{}
-			}
-
-			// Masteries will just share the parent node's name
-			effectName := node.Name
-
-			_, err = tx.Exec(ctx, query, effect.Effect, effectName, effect.Stats, reminders)
-			if err != nil {
-				fmt.Printf("Error inserting effect %d: %v\n", effect.Effect, err)
-			} else {
-				count++
-			}
-		}
-
-		if count%2000 == 0 && count > 0 {
-			fmt.Printf("Progress: %d entries inserted...\n", count)
-		}
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		fmt.Printf("Error inserting passives (nothing was saved): %v\n", err)
+		os.Exit(1)
 	}
-
 	if err := tx.Commit(ctx); err != nil {
 		fmt.Printf("Error committing transaction: %v\n", err)
 		os.Exit(1)
 	}
 
-	fmt.Printf("Successfully seeded %d entries into 'passive_nodes'!\n", count)
+	fmt.Printf("Done. Sent %d entries to 'passive_nodes' (existing ids are left as they are).\n", batch.Len())
+}
+
+// orEmpty turns a nil slice into an empty one, so the JSONB column stores [] and not null.
+func orEmpty(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }

@@ -1,315 +1,257 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/cptleo92/poe-herald/database"
 	"github.com/cptleo92/poe-herald/internal/ggg"
 )
 
-var (
-	guildConfigUpsert    func(database.GuildConfig) error
-	characterGetByUserID func(string) ([]database.Character, error)
-	userGet              func(string) (database.User, error)
-	oauthLinkGenerate    func(string, chan bool) (string, string, error)
-	sendCharSelectMenu   func(*discordgo.Session, *discordgo.InteractionCreate, string)
-	guildConfigGet       func(string) (database.GuildConfig, error)
-	chatCommandStart     func(*discordgo.Session, *discordgo.InteractionCreate)
+// Component custom IDs. Discord sends the ID back when the user picks from a menu.
+const (
+	setChannelSelectID      = "set-channel"
+	linkCharacterSelectID   = "link-character-select"
+	removeCharacterSelectID = "remove-character-select"
+	// swapCharacterSelectID is followed by ":" and the GamePrefixedName of the character to link.
+	swapCharacterSelectID = "swap-character-select"
 )
 
-type Command struct {
-	command *discordgo.ApplicationCommand
-	handler func(s *discordgo.Session, i *discordgo.InteractionCreate)
+type command struct {
+	definition *discordgo.ApplicationCommand
+	handler    interactionHandler
 }
 
-// Prevents behavior where invoking a command handles all of them
-func commandRouter(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	switch i.Type {
-	case discordgo.InteractionApplicationCommand:
-		if command, ok := CommandHandlers[i.ApplicationCommandData().Name]; ok {
-			command.handler(s, i)
-		}
-	case discordgo.InteractionMessageComponent:
-		customID := i.MessageComponentData().CustomID
-		// 1. Try exact match
-		if h, ok := componentsHandlers[customID]; ok {
-			h(s, i)
-			return
-		}
+// commands returns every slash command, keyed by name.
+func (app *application) commands() map[string]command {
+	manageServer := int64(discordgo.PermissionManageServer)
+	noDMs := false
 
-		// 2. Try prefix match for dynamic IDs (e.g. "prefix:args")
-		parts := strings.SplitN(customID, ":", 2)
-		if len(parts) > 1 {
-			if h, ok := componentsHandlers[parts[0]]; ok {
-				h(s, i)
-				return
-			}
-		}
-	case discordgo.InteractionModalSubmit:
-		customID := i.ModalSubmitData().CustomID
-		// 1. Try exact match
-		if h, ok := modalHandlers[customID]; ok {
-			h(s, i)
-			return
-		}
-
-		// 2. Try prefix match for dynamic IDs (e.g. "prefix:args")
-		parts := strings.SplitN(customID, ":", 2)
-		if len(parts) > 1 {
-			if h, ok := modalHandlers[parts[0]]; ok {
-				h(s, i)
-				return
-			}
-		}
-	}
-}
-
-var componentsHandlers = map[string]func(s *discordgo.Session, i *discordgo.InteractionCreate){
-	"set-channel": setChannelComponentHandler,
-}
-
-var modalHandlers = map[string]func(s *discordgo.Session, i *discordgo.InteractionCreate){}
-
-// TODO: permissions
-var CommandHandlers = map[string]Command{
-	"set-channel": {
-		command: &discordgo.ApplicationCommand{
-			Name:        "set-channel",
-			Description: "Set a channel for your bot to spam everyone in",
-		},
-		handler: setChannelHandler,
-	},
-	"remove-character": {
-		command: &discordgo.ApplicationCommand{
-			Name:        "remove-character",
-			Description: "Unlink a character from your account",
-		},
-		handler: removeCharacterHandler,
-	},
-	"link-account": {
-		command: &discordgo.ApplicationCommand{
-			Name:        "link-account",
-			Description: "Link your Path of Exile account via OAuth",
-		},
-		handler: linkAccountHandler,
-	},
-	"link-character": {
-		command: &discordgo.ApplicationCommand{
-			Name:        "link-character",
-			Description: "Link a specific character for tracking",
-		},
-		handler: linkCharacterHandler,
-	},
-	"chat": {
-		command: &discordgo.ApplicationCommand{
-			Name:        "chat",
-			Description: "Ask build questions with linked character or pobb.in context",
-			Options: []*discordgo.ApplicationCommandOption{
-				{
-					Type:        discordgo.ApplicationCommandOptionString,
-					Name:        "question",
-					Description: "What do you want help with?",
-					Required:    true,
-				},
+	list := []command{
+		{
+			definition: &discordgo.ApplicationCommand{
+				Name:        "set-channel",
+				Description: "Set the channel where the bot posts announcements",
+				// Only members who can manage the server see this command, and never in DMs.
+				DefaultMemberPermissions: &manageServer,
+				DMPermission:             &noDMs,
 			},
+			handler: app.handleSetChannel,
 		},
-		handler: chatHandler,
-	},
-}
-
-func chatHandler(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	if chatCommandStart != nil {
-		chatCommandStart(s, i)
-		return
+		{
+			definition: &discordgo.ApplicationCommand{
+				Name:        "link-account",
+				Description: "Link your Path of Exile account via OAuth",
+			},
+			handler: app.handleLinkAccount,
+		},
+		{
+			definition: &discordgo.ApplicationCommand{
+				Name:        "link-character",
+				Description: "Link a specific character for tracking",
+			},
+			handler: app.handleLinkCharacter,
+		},
+		{
+			definition: &discordgo.ApplicationCommand{
+				Name:        "remove-character",
+				Description: "Unlink a character from your account",
+			},
+			handler: app.handleRemoveCharacter,
+		},
 	}
-	sendEphemeralChannelMessage(s, i, "Chat handler not ready. Try again in a moment.")
+
+	byName := make(map[string]command, len(list))
+	for _, c := range list {
+		byName[c.definition.Name] = c
+	}
+	return byName
 }
 
-// Displays channel select. Choice gets sent to component handler below
-func setChannelHandler(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Content: "Select a channel for POE Herald to message in.",
-			Flags:   discordgo.MessageFlagsEphemeral,
+// componentHandlers returns the handlers for select menus, keyed by custom ID.
+func (app *application) componentHandlers() map[string]interactionHandler {
+	return map[string]interactionHandler{
+		setChannelSelectID:      app.handleSetChannelSelect,
+		linkCharacterSelectID:   app.handleLinkCharacterSelect,
+		removeCharacterSelectID: app.handleRemoveCharacterSelect,
+		swapCharacterSelectID:   app.handleSwapCharacterSelect,
+	}
+}
+
+// interactionRouter returns the single handler registered with discordgo.
+// discordgo calls every registered handler for every interaction, so the dispatch happens here.
+func (app *application) interactionRouter() interactionHandler {
+	commands := app.commands()
+	components := app.componentHandlers()
+
+	return func(s *discordgo.Session, i *discordgo.InteractionCreate) {
+		switch i.Type {
+		case discordgo.InteractionApplicationCommand:
+			if c, ok := commands[i.ApplicationCommandData().Name]; ok {
+				c.handler(s, i)
+			}
+		case discordgo.InteractionMessageComponent:
+			// A custom ID is either "name" or "name:argument".
+			name, _, _ := strings.Cut(i.MessageComponentData().CustomID, ":")
+			if h, ok := components[name]; ok {
+				h(s, i)
+			}
+		}
+	}
+}
+
+// handleSetChannel shows a channel picker. The choice goes to handleSetChannelSelect.
+func (app *application) handleSetChannel(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	respondEphemeral(s, i, "Select a channel for POE Herald to message in.",
+		discordgo.ActionsRow{
 			Components: []discordgo.MessageComponent{
-				discordgo.ActionsRow{
-					Components: []discordgo.MessageComponent{
-						discordgo.SelectMenu{
-							MenuType:     discordgo.ChannelSelectMenu,
-							CustomID:     "set-channel",
-							ChannelTypes: []discordgo.ChannelType{discordgo.ChannelTypeGuildText},
-						},
-					},
+				discordgo.SelectMenu{
+					MenuType:     discordgo.ChannelSelectMenu,
+					CustomID:     setChannelSelectID,
+					ChannelTypes: []discordgo.ChannelType{discordgo.ChannelTypeGuildText},
 				},
 			},
-		},
-	})
-	if err != nil {
-		log.Println(err)
-	}
+		})
 }
 
-func setChannelComponentHandler(s *discordgo.Session, i *discordgo.InteractionCreate) {
+func (app *application) handleSetChannelSelect(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	data := i.MessageComponentData()
-	if data.CustomID != "set-channel" || len(data.Values) == 0 {
+	if len(data.Values) == 0 {
 		return
 	}
 
 	channelID := data.Values[0]
 	channel, ok := data.Resolved.Channels[channelID]
 	if !ok {
-		sendEphemeralChannelMessage(s, i, "Unable to find channel!")
+		respondEphemeral(s, i, "Unable to find channel!")
 		return
 	}
 
-	gC := database.GuildConfig{
-		ID:                channel.GuildID,
+	// Use the interaction's guild ID. The resolved channel is a partial object
+	// and Discord does not promise its GuildID.
+	err := app.models.GuildConfigs.Upsert(database.GuildConfig{
+		ID:                i.GuildID,
 		ActiveChannelID:   channelID,
 		ActiveChannelName: channel.Name,
-	}
-
-	err := guildConfigUpsert(gC)
+	})
 	if err != nil {
-		sendEphemeralChannelMessage(s, i, "Unable to set channel!")
-		log.Println(err)
+		log.Println("set-channel upsert:", err)
+		respondEphemeral(s, i, "Unable to set channel!")
 		return
 	}
 
-	sendEphemeralChannelMessage(s, i, fmt.Sprintf("Channel `%v` has been set as your active channel.", channel.Name))
+	respondEphemeral(s, i, fmt.Sprintf("Channel `%v` has been set as your active channel.", channel.Name))
 }
 
-func removeCharacterHandler(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	var userID string
-	if i.Member != nil {
-		userID = i.Member.User.ID
-	} else if i.User != nil {
-		userID = i.User.ID
-	}
+// handleLinkAccount replies with an OAuth link, then waits in the background for the
+// browser flow to finish. OAuth can take minutes, which is longer than an interaction lives,
+// so the confirmation is sent as a DM.
+func (app *application) handleLinkAccount(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	user := interactionUser(i)
 
-	chars, err := characterGetByUserID(userID)
-	if err != nil {
-		log.Println("Error fetching characters for removal:", err)
-		sendEphemeralChannelMessage(s, i, "Something went wrong! Try again later.")
+	intro := "Click the link below to link your Path of Exile account:"
+	existing, err := app.models.Users.Get(user.ID)
+	switch {
+	case err == nil:
+		// Linking again is allowed because GGG tokens expire and cannot be renewed forever.
+		intro = fmt.Sprintf("You are already linked as **%s**. Use `/link-character` to link a character.\n"+
+			"If your link stopped working, click below to link again:", existing.GGGAccountName)
+	case !errors.Is(err, database.ErrNotFound):
+		log.Println("link-account get user:", err)
+		respondEphemeral(s, i, "Something went wrong! Try again later.")
 		return
 	}
 
+	link, result, err := app.startOAuthLink(user.ID)
+	if err != nil {
+		log.Println("link-account generate OAuth link:", err)
+		respondEphemeral(s, i, "Something went wrong! Try again later.")
+		return
+	}
+
+	respondEphemeral(s, i, intro+"\n\n"+link)
+
+	go func() {
+		select {
+		case linked := <-result:
+			if !linked {
+				return
+			}
+			channel, err := s.UserChannelCreate(user.ID)
+			if err != nil {
+				log.Println("link-account create DM channel:", err)
+				return
+			}
+			msg := fmt.Sprintf("✅ %s, your Path of Exile account has been successfully linked! Use `/link-character` to track a character.", user.Mention())
+			if _, err := s.ChannelMessageSend(channel.ID, msg); err != nil {
+				log.Println("link-account send DM:", err)
+			}
+		case <-time.After(oauthStateTTL + time.Minute):
+			// The user never finished the browser flow. Stop waiting so the goroutine can end.
+			// The extra minute covers a callback that starts just before the state expires.
+		}
+	}()
+}
+
+// handleLinkCharacter lists the user's league characters from GGG in a select menu.
+func (app *application) handleLinkCharacter(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	user, ok := app.linkedUser(s, i)
+	if !ok {
+		return
+	}
+
+	// The GGG call below can take longer than Discord's 3 seconds, so acknowledge first.
+	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{Flags: discordgo.MessageFlagsEphemeral},
+	})
+	if err != nil {
+		log.Println("link-character defer:", err)
+		return
+	}
+
+	characters, err := ggg.NewClient(user.OauthAccessToken, app.config.userAgent).FetchCharacters()
+	if err != nil {
+		log.Println("link-character fetch characters:", err)
+		followupEphemeral(s, i, gggErrorMessage(err))
+		return
+	}
+
+	filtered := ggg.FilterLeagueCharacters(characters, maxSelectOptions)
+	if len(filtered) == 0 {
+		followupEphemeral(s, i, "No active league characters found on your account.")
+		return
+	}
+
+	options := make([]discordgo.SelectMenuOption, len(filtered))
+	for idx, c := range filtered {
+		options[idx] = characterOption(ggg.GamePrefixedName(c.Game, c.Name), c.Name, c.Class, c.League, c.Level)
+	}
+	followupEphemeral(s, i, "Select a character to link:",
+		selectMenuRow(linkCharacterSelectID, "Choose a character...", options))
+}
+
+// handleRemoveCharacter lists the user's linked characters in a select menu.
+func (app *application) handleRemoveCharacter(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	chars, err := app.models.Characters.ListByUserID(interactionUser(i).ID)
+	if err != nil {
+		log.Println("remove-character list:", err)
+		respondEphemeral(s, i, "Something went wrong! Try again later.")
+		return
+	}
 	if len(chars) == 0 {
-		sendEphemeralChannelMessage(s, i, "You have no linked characters.")
+		respondEphemeral(s, i, "You have no linked characters.")
 		return
 	}
 
 	options := make([]discordgo.SelectMenuOption, len(chars))
 	for idx, c := range chars {
-		game := c.Game
-		if game == "" {
-			game = ggg.GamePoe1
-		}
-		options[idx] = discordgo.SelectMenuOption{
-			Label:       fmt.Sprintf("%s (Lv. %d %s)", c.Name, c.Level, c.Class),
-			Value:       ggg.GamePrefixedName(game, c.Name),
-			Description: c.League,
-		}
+		options[idx] = characterOption(ggg.GamePrefixedName(c.Game, c.Name), c.Name, c.Class, c.League, c.Level)
 	}
-
-	err = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Content: "Select a character to remove from your account:",
-			Flags:   discordgo.MessageFlagsEphemeral,
-			Components: []discordgo.MessageComponent{
-				discordgo.ActionsRow{
-					Components: []discordgo.MessageComponent{
-						discordgo.SelectMenu{
-							CustomID:    "remove-character-select",
-							Placeholder: "Choose a character...",
-							Options:     options,
-						},
-					},
-				},
-			},
-		},
-	})
-	if err != nil {
-		log.Println("Error sending remove-character menu:", err)
-	}
-}
-
-func linkAccountHandler(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	var userID string
-	var mention string
-	if i.Member != nil {
-		userID = i.Member.User.ID
-		mention = i.Member.User.Mention()
-	} else if i.User != nil {
-		userID = i.User.ID
-		mention = i.User.Mention()
-	}
-
-	// Check if already linked
-	_, err := userGet(userID)
-	if err == nil {
-		sendEphemeralChannelMessage(s, i, "You are already linked to an account. Use `/link-character` to link a character.")
-		return
-	}
-
-	successChannel := make(chan bool, 1)
-	state, link, err := oauthLinkGenerate(userID, successChannel)
-	if err != nil {
-		log.Println("Error generating OAuth link:", err)
-		sendEphemeralChannelMessage(s, i, "Something went wrong! Try again later.")
-		return
-	}
-	_ = state
-
-	err = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Content: fmt.Sprintf("Click the link below to link your Path of Exile account:\n\n%s", link),
-			Flags:   discordgo.MessageFlagsEphemeral,
-		},
-	})
-	if err != nil {
-		log.Println("Error responding to link-account:", err)
-		return
-	}
-
-	// Handle OAuth flow in background
-	go func() {
-		linked := <-successChannel
-		if linked {
-			channel, err := s.UserChannelCreate(userID)
-			if err != nil {
-				log.Println("Error creating DM channel for link success:", err)
-				return
-			}
-			s.ChannelMessageSend(channel.ID, fmt.Sprintf("✅ %s, your Path of Exile account has been successfully linked! Use `/link-character` to track a character.", mention))
-		}
-	}()
-}
-
-func linkCharacterHandler(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	userID := getUserID(i)
-
-	user, err := userGet(userID)
-	if err != nil {
-		sendEphemeralChannelMessage(s, i, "You haven't linked your account yet. Use `/link-account` first.")
-		return
-	}
-
-	err = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Flags: discordgo.MessageFlagsEphemeral,
-		},
-	})
-	if err != nil {
-		log.Println(err)
-		return
-	}
-
-	sendCharSelectMenu(s, i, user.OauthAccessToken)
+	respondEphemeral(s, i, "Select a character to remove from your account:",
+		selectMenuRow(removeCharacterSelectID, "Choose a character...", options))
 }

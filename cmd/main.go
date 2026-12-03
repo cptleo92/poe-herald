@@ -14,16 +14,15 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/cptleo92/poe-herald/database"
-	"github.com/cptleo92/poe-herald/internal/rag"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
 )
 
 type application struct {
-	config    config
-	models    database.Models
-	session   *discordgo.Session
-	ragEngine *rag.Engine
+	config  config
+	models  database.Models
+	session *discordgo.Session
+	oauth   *oauthStates
 }
 
 type config struct {
@@ -34,9 +33,12 @@ type config struct {
 	clientID     string
 	clientSecret string
 	redirectURI  string
+	// userAgent identifies the bot to the GGG API, which rejects the default Go User-Agent.
+	userAgent string
 	// devGuildID, when set, registers slash commands to that one server only
 	// (instant updates, no global clutter). Leave empty in production.
-	devGuildID string
+	devGuildID   string
+	contactEmail string
 }
 
 // version is overridden at build time with -ldflags "-X main.version=<git sha>".
@@ -66,7 +68,7 @@ func run() error {
 		}
 	}
 
-	requiredEnvVars := []string{"BOT_TOKEN", "DB_DSN", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI"}
+	requiredEnvVars := []string{"BOT_TOKEN", "DB_DSN", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "CONTACT_EMAIL"}
 	for _, envVar := range requiredEnvVars {
 		if os.Getenv(envVar) == "" {
 			return fmt.Errorf("missing required environment variable: %s", envVar)
@@ -78,7 +80,9 @@ func run() error {
 	cfg.clientID = os.Getenv("CLIENT_ID")
 	cfg.clientSecret = os.Getenv("CLIENT_SECRET")
 	cfg.redirectURI = os.Getenv("REDIRECT_URI")
+	cfg.userAgent = fmt.Sprintf("OAuth poe-herald/1.0.0 (contact: %s)", os.Getenv("CONTACT_EMAIL"))
 	cfg.devGuildID = os.Getenv("DEV_GUILD_ID")
+	cfg.contactEmail = os.Getenv("CONTACT_EMAIL")
 	if cfg.env == "production" && cfg.devGuildID != "" {
 		return errors.New("DEV_GUILD_ID must not be set in production (commands would only appear in one server)")
 	}
@@ -91,33 +95,11 @@ func run() error {
 	}
 	defer dbpool.Close()
 
-	var ragEngine *rag.Engine
-	if cohereKey := os.Getenv("COHERE_API_KEY"); cohereKey != "" {
-		ragEngine = rag.NewEngine(dbpool, rag.NewCohereClient(cohereKey))
-		log.Println("RAG engine initialized (/chat enabled)")
-	} else {
-		log.Println("COHERE_API_KEY not set; /chat disabled")
-	}
-
 	app := &application{
-		config:    cfg,
-		models:    database.NewModels(dbpool),
-		ragEngine: ragEngine,
+		config: cfg,
+		models: database.NewModels(dbpool),
+		oauth:  newOAuthStates(),
 	}
-
-	guildConfigUpsert = app.models.GuildConfigs.UpsertGuildConfig
-	characterGetByUserID = app.models.Characters.GetByUserID
-	userGet = app.models.Users.GetUser
-	oauthLinkGenerate = app.generateOAuthAuthorizationLink
-	sendCharSelectMenu = app.sendCharacterSelectMenu
-	guildConfigGet = app.models.GuildConfigs.GetByID
-	chatCommandStart = app.handleChatCommand
-	componentsHandlers["link-character-select"] = app.handleCharacterSelect
-	componentsHandlers["remove-character-select"] = app.handleManualRemoveSelect
-	componentsHandlers["swap-character-select"] = app.handleSwapLinkCharSelect
-	componentsHandlers[chatContextSelectID] = app.handleChatLinkedCharacterSelect
-	componentsHandlers[chatPobbButtonID] = app.handleChatPobbButton
-	modalHandlers[chatPobbModalID] = app.handleChatPobbModalSubmit
 
 	// Activate bot
 	log.Println("Creating new Discord session...")
@@ -126,33 +108,33 @@ func run() error {
 		return fmt.Errorf("creating Discord session: %w", err)
 	}
 
+	app.session = s
+
+	// Register the handler before Open so no interaction arrives without one.
+	s.AddHandler(app.interactionRouter())
+
 	if err := s.Open(); err != nil {
 		return fmt.Errorf("connecting to Discord gateway: %w", err)
 	}
 	defer s.Close()
 
-	app.session = s
-
-	// Commands
-	s.AddHandler(commandRouter)
-
 	// Bulk overwrite is idempotent: it replaces the whole command set in one call, so
 	// renamed/removed commands disappear and restarts never leave duplicates.
 	// Commands are intentionally NOT deleted on shutdown (that used to wipe prod's
 	// commands whenever a local bot sharing the token was stopped).
-	scope := "global"
+	commandScope := "global"
 	if cfg.devGuildID != "" {
-		scope = "guild " + cfg.devGuildID
+		commandScope = "guild " + cfg.devGuildID
 	}
-	cmds := make([]*discordgo.ApplicationCommand, 0, len(CommandHandlers))
-	for _, v := range CommandHandlers {
-		cmds = append(cmds, v.command)
+	var cmds []*discordgo.ApplicationCommand
+	for _, c := range app.commands() {
+		cmds = append(cmds, c.definition)
 	}
 	if _, err := s.ApplicationCommandBulkOverwrite(s.State.User.ID, cfg.devGuildID, cmds); err != nil {
-		return fmt.Errorf("registering commands (%s): %w", scope, err)
+		return fmt.Errorf("registering commands (%s): %w", commandScope, err)
 	}
 	log.Printf("Registered %d commands (%s) as bot %q, env=%s, version=%s",
-		len(cmds), scope, s.State.User.Username, cfg.env, version)
+		len(cmds), commandScope, s.State.User.Username, cfg.env, version)
 
 	log.Println("Bot running...")
 
@@ -176,7 +158,10 @@ func run() error {
 		}
 	}()
 
-	cr := app.initializeCron()
+	cr, err := app.newCron()
+	if err != nil {
+		return err
+	}
 	cr.Start()
 
 	// Wait for interrupt signal or a fatal HTTP server error

@@ -1,7 +1,8 @@
 package main
 
 import (
-	"fmt"
+	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ func testNewApplication() *application {
 	return &application{
 		config: config{env: "development"},
 		models: database.Models{},
+		oauth:  newOAuthStates(),
 	}
 }
 
@@ -29,22 +31,20 @@ func TestHealthcheck(t *testing.T) {
 		t.Errorf("expected status OK; got %d", rr.Code)
 	}
 
-	body := rr.Body.String()
-	expected := fmt.Sprintf(`{"status": "available", "environment": "development", "version": %q}`, version)
-	if body != expected {
-		t.Errorf("expected %q; got %q", expected, body)
+	var got map[string]string
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("body is not JSON: %v", err)
+	}
+	want := map[string]string{"status": "available", "environment": "development", "version": version}
+	if !maps.Equal(got, want) {
+		t.Errorf("expected %v; got %v", want, got)
 	}
 }
 
 func TestOauthCallback_InvalidParams(t *testing.T) {
 	app := testNewApplication()
 
-	req := httptest.NewRequest(http.MethodGet, "/oauth/callback", nil)
-	rr := httptest.NewRecorder()
-
-	app.oauthCallback(rr, req)
-
-	test := []struct {
+	tests := []struct {
 		name           string
 		query          string
 		expectedStatus int
@@ -53,11 +53,12 @@ func TestOauthCallback_InvalidParams(t *testing.T) {
 		{"missing params", "", http.StatusBadRequest, "Invalid request"},
 		{"missing code", "?state=123", http.StatusBadRequest, "Invalid request"},
 		{"missing state", "?code=123", http.StatusBadRequest, "Invalid request"},
+		{"unknown state", "?code=123&state=nope", http.StatusBadRequest, "Invalid or expired link"},
 	}
 
-	for _, tt := range test {
+	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/oauth/callback?"+tt.query, nil)
+			req := httptest.NewRequest(http.MethodGet, "/oauth/callback"+tt.query, nil)
 			rr := httptest.NewRecorder()
 
 			app.oauthCallback(rr, req)
@@ -65,34 +66,9 @@ func TestOauthCallback_InvalidParams(t *testing.T) {
 			if rr.Code != tt.expectedStatus {
 				t.Errorf("expected status %d; got %d", tt.expectedStatus, rr.Code)
 			}
-
-			body := rr.Body.String()
-			if !strings.Contains(body, tt.expectedBody) {
+			if body := rr.Body.String(); !strings.Contains(body, tt.expectedBody) {
 				t.Errorf("expected body %q; got %q", tt.expectedBody, body)
 			}
 		})
 	}
 }
-
-// func TestOauthCallback_ValidParams(t *testing.T) {
-// 	app := testNewApplication(t)
-
-// 	state := "fake-state-123"
-// 	OauthMutex.Lock()
-// 	OauthMap[state] = oauthCredentials{
-// 		discordID:    "fake-discord-id-123",
-// 		codeVerifier: "fake-code-verifier-123",
-// 	}
-// 	OauthMutex.Unlock()
-
-// 	defer func() {
-// 		OauthMutex.Lock()
-// 		delete(OauthMap, state)
-// 		OauthMutex.Unlock()
-// 	}()
-
-// 	req := httptest.NewRequest(http.MethodGet, "/oauth/callback?code=123&state="+state, nil)
-// 	rr := httptest.NewRecorder()
-
-// 	app.oauthCallback(rr, req)
-// }

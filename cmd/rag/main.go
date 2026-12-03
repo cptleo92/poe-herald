@@ -5,8 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -23,11 +23,19 @@ func main() {
              (mirror wiki to disk)  (chunk + embed into Postgres from that mirror)
 
   preview    Discover wiki pages; print estimated tokens, cost, and duration.
-  download   Fetch wiki extracts into data/wiki_raw/{game}/{category}/{page}.txt (wiki HTTP only).
-  ingest     Read only from the local mirror (default: data/wiki_raw). Requires COHERE_API_KEY, DB_DSN.
+  download   Fetch wiki extracts into data/wiki_raw/{game}/{category}/{page}.txt.
+  ingest     Chunk and embed page text from the local mirror (default: data/wiki_raw).
+             Requires COHERE_API_KEY, DB_DSN.
+
+  All three list category members from the wiki API and require CONTACT_EMAIL
+  (sent in the User-Agent, as the wikis ask of bots).
 
 `, os.Args[0])
 		os.Exit(1)
+	}
+
+	if err := godotenv.Load(); err != nil {
+		log.Println("Note: No .env file found. Relying on system environment variables.")
 	}
 
 	cmd := os.Args[1]
@@ -62,13 +70,9 @@ func runPreview(args []string) {
 	}
 	gamesToRun := gamesFromFlag(*gameFlag)
 
-	if err := godotenv.Load(); err != nil {
-		log.Println("Note: No .env file found. Relying on system environment variables.")
-	}
-
 	ctx := context.Background()
 
-	allTargets, totalCategories, err := discoverPages(ctx, gamesToRun, *categoriesFile)
+	allTargets, totalCategories, err := discoverPages(ctx, gamesToRun, *categoriesFile, wikiUserAgent())
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -93,8 +97,9 @@ func runDownload(args []string) {
 	gamesToRun := gamesFromFlag(*gameFlag)
 
 	ctx := context.Background()
+	userAgent := wikiUserAgent()
 
-	allTargets, totalCategories, err := discoverPages(ctx, gamesToRun, *categoriesFile)
+	allTargets, totalCategories, err := discoverPages(ctx, gamesToRun, *categoriesFile, userAgent)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -109,9 +114,9 @@ func runDownload(args []string) {
 	}
 	fmt.Printf("Downloading %d wiki pages to %s/...\n\n", len(allTargets), *outDir)
 
-	ingestors := make(map[string]*rag.WikiIngestor)
+	wikis := make(map[string]*rag.WikiClient)
 	for _, g := range gamesToRun {
-		ingestors[g] = rag.NewWikiIngestor(nil, g)
+		wikis[g] = rag.NewWikiClient(g, userAgent)
 	}
 
 	successCount := 0
@@ -120,8 +125,8 @@ func runDownload(args []string) {
 	var failedPages []string
 
 	for i, target := range allTargets {
-		dir := fmt.Sprintf("%s/%s/%s", *outDir, target.Game, sanitizePath(target.Category))
-		filePath := fmt.Sprintf("%s/%s.txt", dir, sanitizePath(target.Page))
+		filePath := mirrorPath(*outDir, target)
+		dir := filepath.Dir(filePath)
 
 		if !*force {
 			if _, err := os.Stat(filePath); err == nil {
@@ -131,7 +136,7 @@ func runDownload(args []string) {
 			}
 		}
 
-		actualTitle, extract, err := ingestors[target.Game].FetchArticle(ctx, target.Page)
+		actualTitle, extract, err := wikis[target.Game].FetchArticle(ctx, target.Page)
 		if err != nil {
 			log.Printf("[%d/%d] [%s] ERROR: %s: %v\n", i+1, len(allTargets), target.Game, target.Page, err)
 			failCount++
@@ -146,6 +151,7 @@ func runDownload(args []string) {
 		if err := os.WriteFile(filePath, []byte(extract), 0o644); err != nil {
 			log.Printf("[%d/%d] [%s] ERROR writing %s: %v\n", i+1, len(allTargets), target.Game, actualTitle, err)
 			failCount++
+			failedPages = append(failedPages, fmt.Sprintf("%s|%s", target.Game, target.Page))
 			continue
 		}
 
@@ -162,13 +168,12 @@ func runDownload(args []string) {
 	fmt.Printf("  Failed:     %d\n", failCount)
 	fmt.Printf("========================================\n")
 
-	if len(failedPages) > 0 {
-		if err := writeFailedToDisk(failedPages); err != nil {
-			fmt.Printf("Failed to save error list: %v\n", err)
-		} else {
-			fmt.Printf("List of failed pages saved to failed_ingestions.txt\n")
-		}
-	}
+	reportFailedPages(failedPages)
+}
+
+// mirrorPath is where a page's text lives in the local wiki mirror.
+func mirrorPath(root string, t IngestTarget) string {
+	return filepath.Join(root, t.Game, sanitizePath(t.Category), sanitizePath(t.Page)+".txt")
 }
 
 // sanitizePath replaces characters that are unsafe in file/directory names.
@@ -205,10 +210,6 @@ func runIngest(args []string) {
 			"(%v)", *localDir, *gameFlag, err)
 	}
 
-	if err := godotenv.Load(); err != nil {
-		log.Println("Note: No .env file found. Relying on system environment variables.")
-	}
-
 	cohereKey := os.Getenv("COHERE_API_KEY")
 	if cohereKey == "" {
 		log.Fatal("FATAL: COHERE_API_KEY is missing. You need this to generate embeddings!")
@@ -230,7 +231,7 @@ func runIngest(args []string) {
 	cohereClient := rag.NewCohereClient(cohereKey)
 	ragEngine := rag.NewEngine(dbPool, cohereClient)
 
-	allTargets, totalCategories, err := discoverPages(ctx, gamesToRun, *categoriesFile)
+	allTargets, totalCategories, err := discoverPages(ctx, gamesToRun, *categoriesFile, wikiUserAgent())
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -251,30 +252,24 @@ func runIngest(args []string) {
 	for i, target := range allTargets {
 		fmt.Printf("[%d/%d] [%s] ", i+1, len(allTargets), target.Game)
 
-		filePath := fmt.Sprintf("%s/%s/%s/%s.txt", *localDir, target.Game, sanitizePath(target.Category), sanitizePath(target.Page))
-		data, readErr := os.ReadFile(filePath)
-		if readErr != nil {
-			log.Printf("ERROR: %s: %v\n", target.Page, readErr)
+		data, err := os.ReadFile(mirrorPath(*localDir, target))
+		if err == nil {
+			_, err = ragEngine.IngestDocument(ctx, rag.Document{
+				Title:     target.Page,
+				Category:  target.Category,
+				Game:      target.Game,
+				SourceURL: rag.WikiPageURL(target.Game, target.Page),
+				Content:   string(data),
+			})
+		}
+		if err != nil {
+			log.Printf("ERROR: %s: %v\n", target.Page, err)
 			failCount++
 			failedPages = append(failedPages, fmt.Sprintf("%s|%s", target.Game, target.Page))
 			continue
 		}
-
-		var sourceURL string
-		if target.Game == "poe2" {
-			sourceURL = "https://www.poe2wiki.net/wiki/" + url.PathEscape(target.Page)
-		} else {
-			sourceURL = "https://www.poewiki.net/wiki/" + url.PathEscape(target.Page)
-		}
-
-		if err := ragEngine.IngestDocument(ctx, target.Page, target.Category, target.Game, sourceURL, string(data)); err != nil {
-			log.Printf("ERROR: Failed to ingest %s: %v\n", target.Page, err)
-			failCount++
-			failedPages = append(failedPages, fmt.Sprintf("%s|%s", target.Game, target.Page))
-		} else {
-			fmt.Printf("OK %s\n", target.Page)
-			successCount++
-		}
+		fmt.Printf("OK %s\n", target.Page)
+		successCount++
 	}
 
 	fmt.Printf("\n========================================\n")
@@ -283,19 +278,32 @@ func runIngest(args []string) {
 	fmt.Printf("  ❌ Failed:  %d\n", failCount)
 	fmt.Printf("========================================\n")
 
-	if len(failedPages) > 0 {
-		err := writeFailedToDisk(failedPages)
-		if err != nil {
-			fmt.Printf("Failed to save error list: %v\n", err)
-		} else {
-			fmt.Printf("List of failed pages saved to failed_ingestions.txt\n")
-		}
+	reportFailedPages(failedPages)
+}
+
+// wikiUserAgent builds the User-Agent for wiki requests from CONTACT_EMAIL.
+func wikiUserAgent() string {
+	contact := os.Getenv("CONTACT_EMAIL")
+	if contact == "" {
+		log.Fatal("FATAL: CONTACT_EMAIL is missing. The wikis ask bots to send a contact address.")
 	}
+	return fmt.Sprintf("poe-herald/1.0.0 (contact: %s)", contact)
+}
+
+func reportFailedPages(failedPages []string) {
+	if len(failedPages) == 0 {
+		return
+	}
+	if err := writeFailedToDisk(failedPages); err != nil {
+		fmt.Printf("Failed to save error list: %v\n", err)
+		return
+	}
+	fmt.Printf("List of failed pages saved to failed_ingestions.txt\n")
 }
 
 func validateGameFlag(game string) error {
 	if game != "poe1" && game != "poe2" && game != "both" {
-		return fmt.Errorf("FATAL: Invalid game. Must be 'poe1', 'poe2', or 'both'.")
+		return fmt.Errorf("invalid game %q: must be poe1, poe2, or both", game)
 	}
 	return nil
 }
@@ -307,9 +315,9 @@ func gamesFromFlag(gameFlag string) []string {
 	return []string{gameFlag}
 }
 
-// discoverPages walks included categories and lists wiki pages. Pass nil engine via
-// NewWikiIngestor(nil, game) — only GetCategoryMembers is used; safe for preview without DB.
-func discoverPages(ctx context.Context, gamesToRun []string, categoriesFile string) ([]IngestTarget, int, error) {
+// discoverPages lists the wiki pages in every [INCLUDE] category, without duplicates per game.
+// It also returns the number of categories read.
+func discoverPages(ctx context.Context, gamesToRun []string, categoriesFile, userAgent string) ([]IngestTarget, int, error) {
 	var allTargets []IngestTarget
 	totalCategories := 0
 
@@ -332,12 +340,12 @@ func discoverPages(ctx context.Context, gamesToRun []string, categoriesFile stri
 		totalCategories += len(includedCategories)
 		fmt.Printf("\nDiscovering pages from %d included categories in %s (Game: %s)...\n", len(includedCategories), catFile, game)
 
-		wikiIngestor := rag.NewWikiIngestor(nil, game)
+		wiki := rag.NewWikiClient(game, userAgent)
 		seen := make(map[string]bool)
 
 		for i, cat := range includedCategories {
 			fmt.Printf("  [%d/%d] [%s] Category: %s... ", i+1, len(includedCategories), game, cat)
-			pages, err := wikiIngestor.GetCategoryMembers(ctx, cat)
+			pages, err := wiki.CategoryMembers(ctx, cat)
 			if err != nil {
 				log.Printf("ERROR: %v (skipping)\n", err)
 				continue

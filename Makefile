@@ -71,9 +71,8 @@ prod/deploy: build ## Manual deploy from laptop (CI does this on push to main wh
 .PHONY: prod/config
 prod/config: ## Push bot.service, Caddyfile and remote/.env to the droplet, then restart
 	@test -f ./remote/.env || (echo "Create remote/.env with production vars" && exit 1)
-	@for k in BOT_TOKEN DB_DSN CLIENT_ID CLIENT_SECRET REDIRECT_URI; do \
+	@for k in BOT_TOKEN DB_DSN CLIENT_ID CLIENT_SECRET REDIRECT_URI CONTACT_EMAIL; do \
 		grep -q "^$$k=" ./remote/.env || { echo "remote/.env is missing $$k"; exit 1; }; done
-	@grep -q '^COHERE_API_KEY=' ./remote/.env || echo "warning: COHERE_API_KEY not in remote/.env, /chat will be disabled in prod"
 	@! grep -q '^DEV_GUILD_ID=' ./remote/.env || (echo "remove DEV_GUILD_ID from remote/.env" && exit 1)
 	rsync -P ./remote/bot.service ./remote/Caddyfile $(DEPLOY_HOST):~
 	rsync -P ./remote/.env $(DEPLOY_HOST):~/poe-herald.env

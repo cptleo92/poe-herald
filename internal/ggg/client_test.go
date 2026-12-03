@@ -15,11 +15,10 @@ func TestFetchCharacterEnvelope(t *testing.T) {
 	}))
 	defer server.Close()
 
-	orig := baseURL
-	baseURL = server.URL
-	defer func() { baseURL = orig }()
+	client := NewClient("token", "ua")
+	client.baseURL = server.URL
 
-	c, err := NewClient("token", "ua").FetchCharacter("Witchy", GamePoe1)
+	c, err := client.FetchCharacter("Witchy", GamePoe1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,9 +35,9 @@ func TestFetchCharacterEnvelope(t *testing.T) {
 
 func TestRateLimit(t *testing.T) {
 	// 1. Clear tracker before tests
-	trackerMutex.Lock()
-	rateLimitTracker = make(map[string]time.Time)
-	trackerMutex.Unlock()
+	rateLimitMutex.Lock()
+	rateLimitedUntil = make(map[string]time.Time)
+	rateLimitMutex.Unlock()
 
 	accessToken := "test-token"
 	userAgent := "test-agent"
@@ -57,12 +56,8 @@ func TestRateLimit(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// Override baseURL
-	originalBaseURL := baseURL
-	baseURL = server.URL
-	defer func() { baseURL = originalBaseURL }()
-
 	client := NewClient(accessToken, userAgent)
+	client.baseURL = server.URL
 
 	// 3. First call should hit mock server and return 429
 	_, err := client.FetchCharacters()
@@ -98,4 +93,21 @@ func TestRateLimit(t *testing.T) {
 	}
 
 	t.Log("Rate limiting successfully blocked redundant request.")
+}
+
+func TestParseGamePrefixedName(t *testing.T) {
+	tests := []struct {
+		in, wantGame, wantName string
+	}{
+		{"poe2:Witchy", GamePoe2, "Witchy"},
+		{"poe1:Witchy", GamePoe1, "Witchy"},
+		{"Witchy", GamePoe1, "Witchy"},
+		{GamePrefixedName(GamePoe2, "a:b"), GamePoe2, "a:b"},
+	}
+	for _, tt := range tests {
+		game, name := ParseGamePrefixedName(tt.in)
+		if game != tt.wantGame || name != tt.wantName {
+			t.Errorf("ParseGamePrefixedName(%q) = %q, %q; want %q, %q", tt.in, game, name, tt.wantGame, tt.wantName)
+		}
+	}
 }

@@ -1,9 +1,10 @@
 package database
 
 import (
-	"context"
+	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -11,83 +12,74 @@ type UserModel struct {
 	DB *pgxpool.Pool
 }
 
+// User is a Discord user with a linked GGG account. ID is the Discord user ID.
+// The db tags map struct fields to column names for pgx.RowToStructByName.
 type User struct {
-	ID                string    `json:"id"`
-	GGGAccountName    string    `json:"ggg_account_name"`
-	OauthAccessToken  string    `json:"oauth_access_token"`
-	OauthRefreshToken string    `json:"oauth_refresh_token"`
-	OauthExpiresAt    time.Time `json:"oauth_expires_at"`
+	ID                string    `db:"id"`
+	GGGAccountName    string    `db:"ggg_account_name"`
+	OauthAccessToken  string    `db:"oauth_access_token"`
+	OauthRefreshToken string    `db:"oauth_refresh_token"`
+	OauthExpiresAt    time.Time `db:"oauth_expires_at"`
 }
 
-func (m *UserModel) InsertUser(user User) error {
+// Upsert stores the user, or replaces the tokens when the user links again.
+// When the user links a different GGG account, the characters of the old account are
+// unlinked, because the new tokens cannot read them.
+func (m *UserModel) Upsert(user User) error {
 	query := `
-		INSERT INTO users (id, ggg_account_name, oauth_access_token, oauth_refresh_token, oauth_expires_at) VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO users (id, ggg_account_name, oauth_access_token, oauth_refresh_token, oauth_expires_at)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (id) DO UPDATE SET
+			ggg_account_name = EXCLUDED.ggg_account_name,
+			oauth_access_token = EXCLUDED.oauth_access_token,
+			oauth_refresh_token = EXCLUDED.oauth_refresh_token,
+			oauth_expires_at = EXCLUDED.oauth_expires_at
 	`
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := queryContext()
 	defer cancel()
 
-	args := []any{user.ID, user.GGGAccountName, user.OauthAccessToken, user.OauthRefreshToken, user.OauthExpiresAt}
+	tx, err := m.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
 
-	_, err := m.DB.Exec(ctx, query, args...)
-	return err
+	_, err = tx.Exec(ctx, `
+		DELETE FROM characters
+		WHERE user_id = $1
+		  AND EXISTS (SELECT 1 FROM users WHERE id = $1 AND ggg_account_name <> $2)`,
+		user.ID, user.GGGAccountName)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.Exec(ctx, query,
+		user.ID, user.GGGAccountName, user.OauthAccessToken, user.OauthRefreshToken, user.OauthExpiresAt)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
-func (m *UserModel) GetUser(id string) (User, error) {
+// Get returns ErrNotFound when the Discord user has no linked account.
+func (m *UserModel) Get(id string) (User, error) {
 	query := `
-		SELECT * FROM users WHERE id = $1
+		SELECT id, ggg_account_name, oauth_access_token, oauth_refresh_token, oauth_expires_at
+		FROM users
+		WHERE id = $1
 	`
 
-	var user User
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := queryContext()
 	defer cancel()
 
-	args := []any{id}
-
-	err := m.DB.QueryRow(ctx, query, args...).Scan(&user.ID, &user.GGGAccountName, &user.OauthAccessToken, &user.OauthRefreshToken, &user.OauthExpiresAt)
+	rows, err := m.DB.Query(ctx, query, id)
 	if err != nil {
 		return User{}, err
 	}
-
-	return user, nil
-}
-
-func (m *UserModel) GetCharacters(id string) ([]Character, error) {
-	query := `
-		SELECT c.id, c.user_id, c.name, c.game, c.realm, c.class, c.league, c.level, c.experience,
-		       c.guild_id, c.linked_at
-		FROM characters c
-		INNER JOIN users u ON c.user_id = u.id
-		WHERE u.id = $1
-	`
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	args := []any{id}
-
-	rows, err := m.DB.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
+	user, err := pgx.CollectExactlyOneRow(rows, pgx.RowToStructByName[User])
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrNotFound
 	}
-	defer rows.Close()
-
-	characters := []Character{}
-	for rows.Next() {
-		var character Character
-		err = rows.Scan(
-			&character.ID, &character.UserID, &character.Name, &character.Game, &character.Realm, &character.Class, &character.League,
-			&character.Level, &character.Experience, &character.GuildID, &character.LinkedAt,
-		)
-		if err != nil {
-			return nil, err
-		}
-		characters = append(characters, character)
-	}
-
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-
-	return characters, nil
+	return user, err
 }

@@ -4,6 +4,7 @@ bin/*
 cmd/probe/*
 
 data/*
+!data/*_categories.txt
 
 # Passives json downloaded from GGG
 passives.json

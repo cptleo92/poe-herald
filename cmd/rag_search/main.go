@@ -13,10 +13,9 @@ import (
 )
 
 func main() {
-	query := flag.String("query", "How does Armour work?", "Question to search or answer")
-	topK := flag.Int("k", 5, "Number of chunks to print in search-only mode")
+	query := flag.String("query", "How does Armour work?", "Text to search for")
+	topK := flag.Int("k", 5, "Number of chunks to print")
 	game := flag.String("game", "", "Filter by game: poe1, poe2, or empty for both")
-	answer := flag.Bool("answer", false, "Run full RAG pipeline (retrieve, rerank, Command R) instead of raw search")
 	flag.Parse()
 
 	if err := godotenv.Load(); err != nil {
@@ -45,15 +44,6 @@ func main() {
 
 	client := rag.NewCohereClient(cohereKey)
 	engine := rag.NewEngine(dbPool, client)
-
-	if *answer {
-		out, err := engine.Answer(ctx, *query, rag.Authoring{WikiGameFilter: *game})
-		if err != nil {
-			log.Fatalf("answer: %v", err)
-		}
-		fmt.Println(out)
-		return
-	}
 
 	results, err := engine.Search(ctx, *query, *topK, *game)
 	if err != nil {
