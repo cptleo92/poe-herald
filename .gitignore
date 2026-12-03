@@ -3,7 +3,6 @@ tmp/*
 bin/*
 cmd/probe/*
 
-.cursor/*
 data/*
 
 # Passives json downloaded from GGG
