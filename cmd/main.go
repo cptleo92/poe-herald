@@ -34,12 +34,24 @@ type config struct {
 	clientID     string
 	clientSecret string
 	redirectURI  string
+	// devGuildID, when set, registers slash commands to that one server only
+	// (instant updates, no global clutter). Leave empty in production.
+	devGuildID string
 }
 
-const version = "1.0.0"
+// version is overridden at build time with -ldflags "-X main.version=<git sha>".
+var version = "dev"
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+	log.Println("Bot stopped")
+}
 
+// run returns errors instead of calling log.Fatal so that deferred cleanup
+// (Discord session, DB pool) always runs, even when startup fails.
+func run() error {
 	// Parse flags
 	var cfg config
 
@@ -47,18 +59,17 @@ func main() {
 	flag.StringVar(&cfg.env, "env", "development", "Environment (development, production)")
 	flag.Parse()
 
-	// Load environment variables (not in prod because it's loaded from /etc/environment)
+	// Load .env locally. In production systemd injects ~/poe-herald.env (EnvironmentFile in remote/bot.service).
 	if cfg.env != "production" {
-		err := godotenv.Load()
-		if err != nil {
-			log.Fatal("Error loading .env file", err)
+		if err := godotenv.Load(); err != nil {
+			return fmt.Errorf("loading .env file: %w", err)
 		}
 	}
 
 	requiredEnvVars := []string{"BOT_TOKEN", "DB_DSN", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI"}
 	for _, envVar := range requiredEnvVars {
 		if os.Getenv(envVar) == "" {
-			log.Fatalf("Missing required environment variable: %s", envVar)
+			return fmt.Errorf("missing required environment variable: %s", envVar)
 		}
 	}
 
@@ -67,12 +78,16 @@ func main() {
 	cfg.clientID = os.Getenv("CLIENT_ID")
 	cfg.clientSecret = os.Getenv("CLIENT_SECRET")
 	cfg.redirectURI = os.Getenv("REDIRECT_URI")
+	cfg.devGuildID = os.Getenv("DEV_GUILD_ID")
+	if cfg.env == "production" && cfg.devGuildID != "" {
+		return errors.New("DEV_GUILD_ID must not be set in production (commands would only appear in one server)")
+	}
 
 	// Open postgres connection
 	log.Println("Connecting to postgres...")
 	dbpool, err := pgxpool.New(context.Background(), cfg.dbDSN)
 	if err != nil {
-		log.Fatal("Error connecting to postgres: ", err)
+		return fmt.Errorf("connecting to postgres: %w", err)
 	}
 	defer dbpool.Close()
 
@@ -108,10 +123,12 @@ func main() {
 	log.Println("Creating new Discord session...")
 	s, err := openDiscordSession(cfg.botToken)
 	if err != nil {
-		log.Fatal("Error opening Discord session: ", err)
+		return fmt.Errorf("creating Discord session: %w", err)
 	}
 
-	s.Open()
+	if err := s.Open(); err != nil {
+		return fmt.Errorf("connecting to Discord gateway: %w", err)
+	}
 	defer s.Close()
 
 	app.session = s
@@ -119,15 +136,23 @@ func main() {
 	// Commands
 	s.AddHandler(commandRouter)
 
-	log.Println("Adding commands...")
-	var registeredCommands []*discordgo.ApplicationCommand
-	for _, v := range CommandHandlers {
-		cmd, err := s.ApplicationCommandCreate(s.State.User.ID, "", v.command)
-		if err != nil {
-			log.Panicf("Cannot create '%v' command: %v", v.command.Name, err)
-		}
-		registeredCommands = append(registeredCommands, cmd)
+	// Bulk overwrite is idempotent: it replaces the whole command set in one call, so
+	// renamed/removed commands disappear and restarts never leave duplicates.
+	// Commands are intentionally NOT deleted on shutdown (that used to wipe prod's
+	// commands whenever a local bot sharing the token was stopped).
+	scope := "global"
+	if cfg.devGuildID != "" {
+		scope = "guild " + cfg.devGuildID
 	}
+	cmds := make([]*discordgo.ApplicationCommand, 0, len(CommandHandlers))
+	for _, v := range CommandHandlers {
+		cmds = append(cmds, v.command)
+	}
+	if _, err := s.ApplicationCommandBulkOverwrite(s.State.User.ID, cfg.devGuildID, cmds); err != nil {
+		return fmt.Errorf("registering commands (%s): %w", scope, err)
+	}
+	log.Printf("Registered %d commands (%s) as bot %q, env=%s, version=%s",
+		len(cmds), scope, s.State.User.Username, cfg.env, version)
 
 	log.Println("Bot running...")
 
@@ -142,20 +167,27 @@ func main() {
 
 	log.Println("Starting server on port", cfg.port)
 
+	// ListenAndServe always returns http.ErrServerClosed after Shutdown; that is the
+	// normal path and must not be treated as a crash.
+	serverErr := make(chan error, 1)
 	go func() {
-		err = srv.ListenAndServe()
-		if err != nil {
-			log.Fatal("Error starting server: ", err)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
 		}
 	}()
 
 	cr := app.initializeCron()
 	cr.Start()
 
-	// Wait for interrupt signal
+	// Wait for interrupt signal or a fatal HTTP server error
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-	<-c
+	var runErr error
+	select {
+	case <-c:
+	case runErr = <-serverErr:
+		runErr = fmt.Errorf("HTTP server: %w", runErr)
+	}
 
 	// Graceful shutdown
 	log.Println("Shutting down...")
@@ -163,18 +195,9 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	err = srv.Shutdown(ctx)
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal("Error shutting down server: ", err)
+	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return errors.Join(runErr, fmt.Errorf("shutting down HTTP server: %w", err))
 	}
 
-	log.Println("Removing commands...")
-	for _, v := range registeredCommands {
-		err := s.ApplicationCommandDelete(s.State.User.ID, "", v.ID)
-		if err != nil {
-			log.Printf("Cannot delete '%v' command: %v", v.Name, err)
-		}
-	}
-
-	log.Println("Bot stopped")
+	return runErr
 }
