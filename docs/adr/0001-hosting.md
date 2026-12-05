@@ -20,7 +20,7 @@ The existing deployment tooling (`remote/bot.service`, `remote/Caddyfile`, `scri
 **Host:** Oracle Cloud Always Free, Ampere A1 (ARM) VM, with the account upgraded to Pay As You Go (PAYG) and a $1 budget alert.
 
 - Always Free resources stay free on a PAYG account. The upgrade is reported to stop idle reclamation and to improve access to A1 capacity.
-- Choose a less popular home region at signup. The home region cannot be changed later.
+- Choose a less popular home region at signup. The home region cannot be changed later. Always Free resources can only be created in the home region, and popular regions often have no free A1 capacity ("Out of host capacity"). The extra latency does not matter: users talk to Discord, not to the VM.
 
 **Fallback:** if Oracle signup fails or no A1 capacity is available, use a DigitalOcean droplet with 1 GB RAM (about $6/month).
 
