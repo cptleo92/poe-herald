@@ -36,7 +36,7 @@ ssh "$DEPLOY_HOST" 'set -euo pipefail
 
 echo "==> Waiting for $HEALTH_URL to report version $VERSION"
 for _ in $(seq 1 20); do
-  if body=$(curl -fsS --max-time 5 "$HEALTH_URL" 2>/dev/null) && grep -q "\"$VERSION\"" <<<"$body"; then
+  if body=$(curl -sS --fail-with-body --max-time 5 "$HEALTH_URL" 2>/dev/null) && grep -q "\"$VERSION\"" <<<"$body"; then
     echo "Healthy: $body"
     exit 0
   fi

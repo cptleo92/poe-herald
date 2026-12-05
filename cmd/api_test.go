@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
-	"maps"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,31 +15,63 @@ import (
 
 func testNewApplication() *application {
 	return &application{
-		config: config{env: "development"},
-		models: database.Models{},
-		oauth:  newOAuthStates(),
+		config:       config{env: "development"},
+		models:       database.Models{},
+		oauth:        newOAuthStates(),
+		dbPing:       func(context.Context) error { return nil },
+		discordReady: func() bool { return true },
 	}
 }
 
 func TestHealthcheck(t *testing.T) {
-	app := testNewApplication()
-
-	req := httptest.NewRequest(http.MethodGet, "/healthcheck", nil)
-	rr := httptest.NewRecorder()
-
-	app.healthcheck(rr, req)
-
-	if rr.Code != http.StatusOK {
-		t.Errorf("expected status OK; got %d", rr.Code)
+	tests := []struct {
+		name         string
+		dbErr        error
+		discordReady bool
+		wantCode     int
+		wantStatus   string
+		wantFailed   []string
+	}{
+		{"healthy", nil, true, http.StatusOK, "available", nil},
+		{"database down", errors.New("connection refused"), true, http.StatusServiceUnavailable, "unavailable", []string{"database"}},
+		{"discord not ready", nil, false, http.StatusServiceUnavailable, "unavailable", []string{"discord"}},
+		{"both down", errors.New("connection refused"), false, http.StatusServiceUnavailable, "unavailable", []string{"database", "discord"}},
 	}
 
-	var got map[string]string
-	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
-		t.Fatalf("body is not JSON: %v", err)
-	}
-	want := map[string]string{"status": "available", "environment": "development", "version": version}
-	if !maps.Equal(got, want) {
-		t.Errorf("expected %v; got %v", want, got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := testNewApplication()
+			app.dbPing = func(context.Context) error { return tt.dbErr }
+			app.discordReady = func() bool { return tt.discordReady }
+
+			req := httptest.NewRequest(http.MethodGet, "/healthcheck", nil)
+			rr := httptest.NewRecorder()
+			app.healthcheck(rr, req)
+
+			if rr.Code != tt.wantCode {
+				t.Errorf("expected status %d; got %d", tt.wantCode, rr.Code)
+			}
+
+			var got struct {
+				Status      string   `json:"status"`
+				Environment string   `json:"environment"`
+				Version     string   `json:"version"`
+				Failed      []string `json:"failed"`
+			}
+			if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+				t.Fatalf("body is not JSON: %v", err)
+			}
+			if got.Status != tt.wantStatus {
+				t.Errorf("expected status %q; got %q", tt.wantStatus, got.Status)
+			}
+			// Keep version in every response: deploy.sh matches it, and it shows which build is unhealthy.
+			if got.Environment != "development" || got.Version != version {
+				t.Errorf("expected environment/version development/%s; got %s/%s", version, got.Environment, got.Version)
+			}
+			if !slices.Equal(got.Failed, tt.wantFailed) {
+				t.Errorf("expected failed %v; got %v", tt.wantFailed, got.Failed)
+			}
+		})
 	}
 }
 
