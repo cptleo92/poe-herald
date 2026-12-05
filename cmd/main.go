@@ -23,6 +23,9 @@ type application struct {
 	models  database.Models
 	session *discordgo.Session
 	oauth   *oauthStates
+	// dbPing and discordReady back /healthcheck. They are funcs so tests can fake them.
+	dbPing       func(context.Context) error
+	discordReady func() bool
 }
 
 type config struct {
@@ -99,6 +102,7 @@ func run() error {
 		config: cfg,
 		models: database.NewModels(dbpool),
 		oauth:  newOAuthStates(),
+		dbPing: dbpool.Ping,
 	}
 
 	// Activate bot
@@ -109,6 +113,12 @@ func run() error {
 	}
 
 	app.session = s
+	app.discordReady = func() bool {
+		// discordgo writes DataReady under the session lock, so read it under the lock too.
+		s.RLock()
+		defer s.RUnlock()
+		return s.DataReady
+	}
 
 	// Register the handler before Open so no interaction arrives without one.
 	s.AddHandler(app.interactionRouter())

@@ -1,6 +1,6 @@
 # 0003. Uptime and backup monitoring
 
-- Status: Accepted (not yet implemented)
+- Status: Accepted (deep health check implemented; Better Stack setup pending)
 - Date: 2026-12-03
 
 ## Context
@@ -57,6 +57,7 @@ The current `/healthcheck` endpoint is shallow. It returns `"available"` wheneve
 
 - **Cost:** $0.
 - **Coverage:** an outage of the VM, the process, the HTTP path, Postgres, or the gateway raises an alert. So does a missed backup.
+- **Slow gateway detection:** discordgo sets `DataReady` to true again after each heartbeat it sends, and sets it to false only after a read error or about 5 missed heartbeat ACKs. A silently stalled gateway connection can pass the check for a few minutes. This is accepted: the confirmation period already allows minutes of delay. If it becomes a problem, also check the age of `LastHeartbeatAck`.
 - **Discord outages:** an outage at Discord also raises an alert, even though it cannot be fixed. This is rare, and "the bot is down" is still true.
 - **Response time:** with email only, response time depends on how often email is checked. This is acceptable for a bot with very few users. At a larger scale, add push or paging for "bot down".
 - **Code change:** a small change to `cmd/api.go`: the healthcheck handler needs access to the database pool and the Discord session.

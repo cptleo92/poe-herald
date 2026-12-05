@@ -57,7 +57,7 @@ dev/import-user: ## Copy your linked GGG account from prod to local: make dev/im
 
 .PHONY: prod/status
 prod/status: ## Health check + systemd status
-	@curl -fsS https://bot.poe-herald.com/healthcheck && echo
+	@curl -sS --fail-with-body https://bot.poe-herald.com/healthcheck; echo
 	@ssh $(DEPLOY_HOST) 'systemctl status bot --no-pager -n 0'
 
 .PHONY: prod/logs
