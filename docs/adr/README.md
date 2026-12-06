@@ -18,6 +18,7 @@ Poe Herald is a Discord bot for a small group of friends, built partly as a port
 | [0004](0004-error-reporting.md) | Error reporting | Accepted |
 | [0005](0005-oauth-token-lifecycle.md) | GGG OAuth token lifecycle | Accepted |
 | [0006](0006-chat-v2-architecture.md) | Chat v2: grounding, tool loop, and build order | Accepted |
+| [0007](0007-chat-v2-step-1.md) | Chat v2 step 1: wiki format, model provider, and follow-ups | Accepted |
 
 ## Template
 
